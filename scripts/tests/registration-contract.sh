@@ -1,6 +1,8 @@
 #!/bin/sh
 # Run from any directory after syncing the hindsight-api-slim environment.
 set -eu
+# Match the API verification environment rather than an inherited tool environment.
+unset UV_PROJECT_ENVIRONMENT UV_NO_SYNC VIRTUAL_ENV PYTHONPATH
 # Reuse the synced environment; this script resolves and installs nothing.
 export UV_NO_SYNC=1
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
@@ -9,7 +11,7 @@ cd "$(dirname "$0")/../../hindsight-api-slim"
 mkdir -p ../artifacts/registration-contract
 # Attempt both selections even when one fails, preserving pytest's actual XML.
 status=0
-uv run pytest \
+uv run --python 3.12 --no-python-downloads pytest \
  tests/test_backend_registration.py::test_absent_migration_callback_is_noop_for_builtins \
  tests/test_backend_registration.py::test_backend_mode_bypass_off_event_loop_completion_and_failure \
  tests/test_backend_registration.py::test_default_postgresql_lowercasing_and_url_safe_errors \
@@ -21,7 +23,7 @@ uv run pytest \
  tests/test_backend_registration.py::test_registration_refuses_invalid_providers \
  tests/test_backend_registration.py::test_repeated_operations_resolution_preserves_singleton_identity \
  --junitxml=../artifacts/registration-contract/registration.xml || status=1
-uv run pytest \
+uv run --python 3.12 --no-python-downloads pytest \
  tests/test_db_abstraction.py::TestConfig::test_database_backend_field_exists \
  tests/test_db_abstraction.py::TestConfig::test_default_database_backend \
  tests/test_db_abstraction.py::TestFactories::test_create_postgresql_backend \
@@ -32,7 +34,7 @@ uv run pytest \
  tests/test_operation_retention_migration.py::test_operation_retention_migration_follows_current_head_and_covers_both_dialects \
  --junitxml=../artifacts/registration-contract/builtins.xml || status=1
 # Pytest can exit successfully with skips; acceptance requires every case to pass.
-uv run python - <<'PY' || status=1
+uv run --python 3.12 --no-python-downloads python - <<'PY' || status=1
 from pathlib import Path
 from xml.etree import ElementTree
 
