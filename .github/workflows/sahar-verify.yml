@@ -14,8 +14,34 @@ permissions:
   pull-requests: read
 
 jobs:
+  # Trust boundary: nothing below executes the requested head or sees a secret until this job proves the
+  # head is the current head of exactly one OPEN pull request whose head branch lives in THIS repository
+  # (a fork's head is refused). It never checks out the requested code and holds no secret.
+  authorize:
+    name: authorize
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      pull_request: ${{ steps.authorize.outputs.pull_request }}
+    steps:
+      - name: Authorize the requested head before any credentialed step
+        id: authorize
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFY_HEAD: ${{ inputs.verify_head }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$VERIFY_HEAD" =~ ^[0-9a-f]{40}$ ]] || { echo "verify_head is not a 40-hex sha" >&2; exit 1; }
+          prs=$(gh api "repos/$GITHUB_REPOSITORY/commits/$VERIFY_HEAD/pulls")
+          pr=$(jq -er --arg h "$VERIFY_HEAD" --arg repo "$GITHUB_REPOSITORY" \
+            '[.[] | select(.state=="open" and .head.sha==$h and .head.repo.full_name==$repo)]
+             | if length==1 then .[0].number else error("no single open same-repository PR has this head") end' <<< "$prs")
+          echo "pull_request=$pr" >> "$GITHUB_OUTPUT"
+
   gate:
     name: gate
+    needs: authorize
     runs-on: ubuntu-latest
     timeout-minutes: 90
     defaults:
@@ -111,6 +137,7 @@ jobs:
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
+          AUTHORIZED_PR: ${{ needs.authorize.outputs.pull_request }}
           COMPLETED: ${{ steps.suite.outputs.completed }}
           RESULT: ${{ steps.suite.outcome }}
         run: |
@@ -118,10 +145,7 @@ jobs:
           [[ "$VERIFY_HEAD" =~ ^[0-9a-f]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$VERIFY_HEAD"
           run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID")
-          prs=$(gh api "repos/$GITHUB_REPOSITORY/commits/$VERIFY_HEAD/pulls")
-          pr=$(jq -er --arg h "$VERIFY_HEAD" \
-            '[.[] | select(.state=="open" and .head.sha==$h)]
-             | if length==1 then .[0].number else error("ambiguous PR") end' <<< "$prs")
+          pr="$AUTHORIZED_PR"
           scope='[]'
           if [ "$COMPLETED" = true ]; then scope='["suite"]'; fi
           conclusion=failure
