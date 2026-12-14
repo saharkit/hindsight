@@ -1,0 +1,28 @@
+{
+  "schema_version": 2,
+  "repository": "saharkit/hindsight",
+  "contract_id": "hindsight-ci-verify",
+  "revision": "1",
+  "command": "cd hindsight-api-slim && bash -c 'result=0; for shard in 1 2 3; do uv run --with pytest-split pytest tests -v -m \"not hs_llm_mat and not hs_llm_core\" --splits 3 --group \"$shard\" || result=1; done; exit \"$result\"'",
+  "comparison_inputs": ["commit_sha"],
+  "scope": ["suite"],
+  "venues": ["ci"],
+  "signers": ["hindsight-ci"],
+  "ci_adapter": {
+    "identity": "hindsight-ci-verify-v1",
+    "workflow": ".github/workflows/sahar-verify.yml",
+    "workflow_revision": "9d7c0540c17d834e66b7e16f22229a9924b7e29b",
+    "events": ["workflow_dispatch"],
+    "request_operation": "workflow_dispatch:verify_head",
+    "completion_schema": "VERIFY-COMPLETION-V1"
+  },
+  "required_checks": ["gate"],
+  "verify_caller_workflow": ".github/workflows/sahar-verify.yml",
+  "verify_caller_job": "gate",
+  "implement_image": "us-central1-docker.pkg.dev/flowkit-home/flowkit-docker/kit-verify-hindsight@sha256:96dfe1b5132a9b25cb343f093c4bd0c70c1e7bba21d5bcbbbe147288d174ca80",
+  "implement_test_command": "cd hindsight-api-slim && bash -c 'result=0; for shard in 1 2 3; do uv run --with pytest-split pytest tests -v -m \"not hs_llm_mat and not hs_llm_core\" --splits 3 --group \"$shard\" || result=1; done; exit \"$result\"'",
+  "test_path_shapes": ["hindsight-api-slim/"],
+  "test_path_suffixes": [".py"],
+  "lane_facts": "README.md",
+  "cross_repo_preconditions": []
+}

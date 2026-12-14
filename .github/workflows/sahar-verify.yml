@@ -1,0 +1,167 @@
+name: Sahar verify
+
+on:
+  workflow_dispatch:
+    inputs:
+      verify_head:
+        description: Immutable PR head SHA to verify
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
+jobs:
+  # Trust boundary: nothing below executes the requested head or sees a secret until this job proves the
+  # head is the current head of exactly one OPEN pull request whose head branch lives in THIS repository
+  # (a fork's head is refused). It never checks out the requested code and holds no secret.
+  authorize:
+    name: authorize
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      pull_request: ${{ steps.authorize.outputs.pull_request }}
+    steps:
+      - name: Authorize the requested head before any credentialed step
+        id: authorize
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFY_HEAD: ${{ inputs.verify_head }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$VERIFY_HEAD" =~ ^[0-9a-f]{40}$ ]] || { echo "verify_head is not a 40-hex sha" >&2; exit 1; }
+          prs=$(gh api "repos/$GITHUB_REPOSITORY/commits/$VERIFY_HEAD/pulls")
+          pr=$(jq -er --arg h "$VERIFY_HEAD" --arg repo "$GITHUB_REPOSITORY" \
+            '[.[] | select(.state=="open" and .head.sha==$h and .head.repo.full_name==$repo)]
+             | if length==1 then .[0].number else error("no single open same-repository PR has this head") end' <<< "$prs")
+          echo "pull_request=$pr" >> "$GITHUB_OUTPUT"
+
+  gate:
+    name: gate
+    needs: authorize
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERIFY_HEAD: ${{ inputs.verify_head }}
+      WORKFLOW_SHA: ${{ github.workflow_sha }}
+      HINDSIGHT_API_LLM_PROVIDER: openai
+      HINDSIGHT_API_LLM_BASE_URL: https://inference.dev.hindsight.vectorize.io/v1
+      HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
+      HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
+      HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: 'false'
+      HINDSIGHT_API_LLM_MAX_RETRIES: '8'
+      HINDSIGHT_API_LLM_INITIAL_BACKOFF: '2'
+      HINDSIGHT_API_LLM_VERTEXAI_SERVICE_ACCOUNT_KEY: /tmp/gcp-credentials.json
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
+      HINDSIGHT_API_EMBEDDINGS_OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_REGION_NAME: ${{ secrets.AWS_REGION_NAME }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Validate requested head
+        run: '[[ "$VERIFY_HEAD" =~ ^[0-9a-f]{40}$ ]]'
+      - name: Checkout requested head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.verify_head }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bind checkout
+        run: test "$(git rev-parse HEAD)" = "$VERIFY_HEAD"
+      - name: Setup GCP credentials
+        env:
+          GCP_VERTEXAI_CREDENTIALS: ${{ secrets.GCP_VERTEXAI_CREDENTIALS }}
+        run: |
+          printf '%s' "$GCP_VERTEXAI_CREDENTIALS" > /tmp/gcp-credentials.json
+          PROJECT_ID=$(jq -er '.project_id' /tmp/gcp-credentials.json)
+          echo "HINDSIGHT_API_LLM_VERTEXAI_PROJECT_ID=$PROJECT_ID" >> "$GITHUB_ENV"
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          prune-cache: false
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version-file: .python-version
+      - name: Build API
+        working-directory: ./hindsight-api-slim
+        run: uv build
+      - name: Install dependencies
+        working-directory: ./hindsight-api-slim
+        run: uv sync --frozen --all-extras --index-strategy unsafe-best-match
+      - name: Pre-download models
+        working-directory: ./hindsight-api-slim
+        run: |
+          uv run python - <<'PY'
+          from sentence_transformers import SentenceTransformer, CrossEncoder
+
+          print("Downloading embedding model...")
+          SentenceTransformer("BAAI/bge-small-en-v1.5")
+          print("Downloading cross-encoder model...")
+          CrossEncoder("hindsight-ai/hs-rerank-1")
+          print("Models downloaded successfully")
+          PY
+      - name: Install ffmpeg
+        run: command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg)
+      - name: Execute declared suite
+        id: suite
+        working-directory: ./hindsight-api-slim
+        run: |
+          set +e
+          completed=true
+          result=0
+          for shard in 1 2 3; do
+            uv run --with pytest-split pytest tests -v -m "not hs_llm_mat and not hs_llm_core" --splits 3 --group "$shard"
+            rc=$?
+            case "$rc" in
+              0) ;;
+              1) result=1 ;;
+              *) completed=false; result=1 ;;
+            esac
+          done
+          if [ "$completed" = true ]; then
+            echo completed=true >> "$GITHUB_OUTPUT"
+          fi
+          exit "$result"
+      - name: Emit completion
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTHORIZED_PR: ${{ needs.authorize.outputs.pull_request }}
+          COMPLETED: ${{ steps.suite.outputs.completed }}
+          RESULT: ${{ steps.suite.outcome }}
+        run: |
+          set -euo pipefail
+          [[ "$VERIFY_HEAD" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$VERIFY_HEAD"
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID")
+          pr="$AUTHORIZED_PR"
+          scope='[]'
+          if [ "$COMPLETED" = true ]; then scope='["suite"]'; fi
+          conclusion=failure
+          if [ "$COMPLETED" = true ] && [ "$RESULT" = success ]; then conclusion=success; fi
+          environment="sha256:$(sha256sum uv.lock hindsight-api-slim/pyproject.toml .python-version | sha256sum | cut -d' ' -f1)"
+          command="sha256:$(printf '%s\nsuite\n' 'cd hindsight-api-slim && bash -c '\''result=0; for shard in 1 2 3; do uv run --with pytest-split pytest tests -v -m "not hs_llm_mat and not hs_llm_core" --splits 3 --group "$shard" || result=1; done; exit "$result"'\''' | sha256sum | cut -d' ' -f1)"
+          payload=$(jq -cn \
+            --arg repository "$GITHUB_REPOSITORY" --argjson pull_request "$pr" \
+            --arg published_head "$VERIFY_HEAD" --arg checkout_sha "$(git rev-parse HEAD)" \
+            --arg workflow ".github/workflows/sahar-verify.yml" \
+            --arg workflow_revision "$WORKFLOW_SHA" --arg event "$GITHUB_EVENT_NAME" \
+            --argjson run_id "$GITHUB_RUN_ID" --argjson run_attempt "$GITHUB_RUN_ATTEMPT" \
+            --argjson check_suite_id "$(jq -er .check_suite_id <<< "$run")" \
+            --arg environment_identity "$environment" --arg command_scope_identity "$command" \
+            --argjson completed_scope "$scope" --arg conclusion "$conclusion" \
+            '$ARGS.named')
+          echo "VERIFY-COMPLETION-V1:$(printf %s "$payload" | base64 -w0)"
+          test "$COMPLETED" = true
+          test "$RESULT" = success
