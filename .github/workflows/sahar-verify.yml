@@ -81,6 +81,11 @@ jobs:
         env:
           GCP_VERTEXAI_CREDENTIALS: ${{ secrets.GCP_VERTEXAI_CREDENTIALS }}
         run: |
+          # The fork holds no GCP secret; the declared suite excludes the LLM-marked tests, so run without it.
+          if [ -z "$GCP_VERTEXAI_CREDENTIALS" ]; then
+            echo "GCP_VERTEXAI_CREDENTIALS is not set; skipping Vertex AI setup"
+            exit 0
+          fi
           printf '%s' "$GCP_VERTEXAI_CREDENTIALS" > /tmp/gcp-credentials.json
           PROJECT_ID=$(jq -er '.project_id' /tmp/gcp-credentials.json)
           echo "HINDSIGHT_API_LLM_VERTEXAI_PROJECT_ID=$PROJECT_ID" >> "$GITHUB_ENV"
