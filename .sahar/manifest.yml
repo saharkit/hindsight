@@ -11,7 +11,7 @@
   "ci_adapter": {
     "identity": "hindsight-ci-verify-v1",
     "workflow": ".github/workflows/sahar-verify.yml",
-    "workflow_revision": "9d7c0540c17d834e66b7e16f22229a9924b7e29b",
+    "workflow_revision": "c35b74d1c6d0a5eec7199038f7d7183cad1a6592",
     "events": ["workflow_dispatch"],
     "request_operation": "workflow_dispatch:verify_head",
     "completion_schema": "VERIFY-COMPLETION-V1"
