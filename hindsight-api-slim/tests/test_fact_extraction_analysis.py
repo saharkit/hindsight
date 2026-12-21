@@ -38,6 +38,7 @@ def llm_config():
 
 
 @pytest.mark.asyncio
+@pytest.mark.hs_llm_core
 async def test_fact_extraction_basic_analysis(llm_config):
     """
     Test fact extraction and analyze token usage with sample content.
