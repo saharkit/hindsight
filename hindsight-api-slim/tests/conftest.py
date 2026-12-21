@@ -6,6 +6,8 @@ import asyncio
 import importlib.util
 import inspect
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import filelock
@@ -253,7 +255,7 @@ def db_url():
 
 
 @pytest.fixture(scope="session")
-def pg0_db_url(db_url, tmp_path_factory, worker_id):
+def _shared_pg0_db_url(db_url, tmp_path_factory, worker_id):
     """
     Session-scoped fixture that ensures pg0 is running, migrations are applied,
     and returns the database URL.
@@ -358,26 +360,42 @@ def pg0_db_url(db_url, tmp_path_factory, worker_id):
     return url
 
 
-@pytest.fixture(scope="module")
-def fresh_db_url(pg0_db_url):
-    """An empty database of the module's own, on the shared test server.
+@pytest.fixture(scope="session")
+def pg0_db_url(_shared_pg0_db_url) -> Iterator[str]:
+    """Provide a migrated database owned exclusively by this pytest worker."""
+    from hindsight_api.migrations import run_migrations
 
-    For tests that walk migration history (upgrade, downgrade, seed in between):
-    they need a schema nobody else touches, but not a server of their own.
-    Starting a server per module raced xdist workers onto the same port (#5956).
-    """
+    # Banks alone do not isolate relation-level DDL or whole-table cleanup.
+    # A database also isolates public-schema queries and hard-coded index names.
+    with _test_database(_shared_pg0_db_url) as url:
+        run_migrations(url)
+        yield url
+
+
+@pytest.fixture(scope="module")
+def fresh_db_url(pg0_db_url) -> Iterator[str]:
+    """Provide an empty module-owned database for migration-history tests."""
+    with _test_database(pg0_db_url) as url:
+        yield url
+
+
+@contextmanager
+def _test_database(db_url: str) -> Iterator[str]:
+    """Create and remove a private database on the existing test server."""
     import uuid
 
     from sqlalchemy import create_engine, make_url, text
 
     name = f"hs_test_{uuid.uuid4().hex[:12]}"
-    admin = create_engine(pg0_db_url, isolation_level="AUTOCOMMIT")
+    admin = create_engine(db_url, isolation_level="AUTOCOMMIT")
     try:
         with admin.connect() as conn:
             conn.execute(text(f'CREATE DATABASE "{name}"'))
-        yield make_url(pg0_db_url).set(database=name).render_as_string(hide_password=False)
-        with admin.connect() as conn:
-            conn.execute(text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
+        try:
+            yield make_url(db_url).set(database=name).render_as_string(hide_password=False)
+        finally:
+            with admin.connect() as conn:
+                conn.execute(text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
     finally:
         admin.dispose()
 
