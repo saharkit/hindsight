@@ -7,6 +7,7 @@ avoiding Python-level wrapping overhead (~570K __getitem__ calls per
 20-query benchmark → measurable regression when wrapped).
 """
 
+import asyncio
 import importlib
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -16,7 +17,13 @@ from urllib.parse import parse_qs, urlparse
 
 import asyncpg
 
-from .base import DatabaseBackend, DatabaseConnection
+from .base import (
+    DatabaseBackend,
+    DatabaseConnection,
+    TransactionAbortedError,
+    TransactionOutcomeUnknownError,
+    _refuse_nested_transaction,
+)
 from .pool_instrumentation import PoolStats, instrument_acquire
 
 logger = logging.getLogger(__name__)
@@ -109,6 +116,7 @@ class PostgresConnection(DatabaseConnection):
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator["PostgresConnection"]:
+        _refuse_nested_transaction()
         outermost = not self._conn.is_in_transaction()
         try:
             async with self._conn.transaction():
@@ -402,6 +410,7 @@ class PostgreSQLBackend(DatabaseBackend):
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[PostgresConnection]:
+        _refuse_nested_transaction()
         pool = self._ensure_pool()
         async with instrument_acquire(
             pool.acquire(timeout=self._acquire_timeout_s),
@@ -410,6 +419,33 @@ class PostgreSQLBackend(DatabaseBackend):
         ) as conn:
             async with PostgresConnection(conn).transaction() as tx:
                 yield tx
+
+    @asynccontextmanager
+    async def _transaction_attempt(self) -> AsyncIterator[PostgresConnection]:
+        """Run one serializable attempt without introducing a savepoint."""
+        async with self.acquire() as wrapper:
+            tx = wrapper._conn.transaction(isolation="serializable")
+            committing = False
+            try:
+                await tx.start()
+                yield wrapper
+                await wrapper._run_before_commit()
+                committing = True
+                await tx.commit()
+            except BaseException as error:
+                # Preserve the original failure even when cleanup discovers a broken session.
+                try:
+                    if wrapper._conn.is_in_transaction():
+                        await tx.rollback()
+                except BaseException:
+                    wrapper._conn.terminate()
+                if isinstance(error, asyncpg.PostgresError) and error.sqlstate in {"40001", "40P01"}:
+                    raise TransactionAbortedError() from error
+                if committing and isinstance(error, (ConnectionError, asyncio.CancelledError, TimeoutError)):
+                    raise TransactionOutcomeUnknownError("Transaction commit outcome is unknown") from error
+                raise
+            finally:
+                wrapper._before_commit.clear()
 
     def get_pool(self) -> asyncpg.Pool:
         return self._ensure_pool()
