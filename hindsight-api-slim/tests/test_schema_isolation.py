@@ -9,7 +9,6 @@ import asyncio
 import uuid
 
 import pytest
-import pytest_asyncio
 
 from hindsight_api.engine.schema import fq_store_table
 from hindsight_api.extensions import RequestContext, TenantContext, TenantExtension
@@ -426,3 +425,24 @@ class TestSchemaIsolation:
 
         memory._tenant_extension = None
         _current_schema.set("public")
+
+
+async def test_worker_database_isolates_public_relations(pg0_db_url, _shared_pg0_db_url) -> None:
+    """Keep worker DDL out of the shared database used to start the server."""
+    import asyncpg
+    from sqlalchemy import make_url
+
+    assert make_url(pg0_db_url).database != make_url(_shared_pg0_db_url).database
+    marker = f"worker_isolation_{uuid.uuid4().hex}"
+    own = await asyncpg.connect(pg0_db_url)
+    try:
+        shared = await asyncpg.connect(_shared_pg0_db_url)
+        try:
+            await own.execute(f'CREATE TABLE public."{marker}" (id integer)')
+            assert await own.fetchval("SELECT to_regclass('public.banks')") is not None
+            assert await shared.fetchval("SELECT to_regclass($1)", f"public.{marker}") is None
+        finally:
+            await shared.close()
+    finally:
+        await own.execute(f'DROP TABLE IF EXISTS public."{marker}"')
+        await own.close()
