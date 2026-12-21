@@ -4,7 +4,10 @@ Defines the interfaces that all database backends (PostgreSQL, Oracle, etc.)
 must implement. Business logic depends only on these interfaces.
 """
 
+import asyncio
+import contextvars
 import json
+import random
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager
@@ -13,9 +16,44 @@ from dataclasses import dataclass, field
 # TYPE_CHECKING-only import to avoid circular import at runtime.
 # DataAccessOps lives in ops.py which imports nothing from base.py,
 # so the cycle is: base -> ops (type-only) and ops -> (nothing from base).
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from .result import ResultRow
+
+_T = TypeVar("_T")
+_callback_active: contextvars.ContextVar[bool] = contextvars.ContextVar("transaction_callback_active", default=False)
+
+
+class TransactionAbortedError(Exception):
+    """The provider guarantees that the entire transaction was aborted."""
+
+    def __init__(self, *, retry_delay: float = 0.0) -> None:
+        super().__init__("Transaction aborted")
+        self.retry_delay = retry_delay
+
+
+class TransactionRetryExhaustedError(Exception):
+    """The callback could not commit within its retry budget."""
+
+    def __init__(self, operation_id: str, attempt_count: int, reason: str) -> None:
+        super().__init__("Transaction retry budget exhausted")
+        self.operation_id = operation_id
+        self.attempt_count = attempt_count
+        self.reason = reason
+
+
+class NestedTransactionError(Exception):
+    """A callback attempted a nested transaction or savepoint."""
+
+
+class TransactionOutcomeUnknownError(Exception):
+    """The provider cannot safely establish the transaction's commit outcome."""
+
+
+def _refuse_nested_transaction() -> None:
+    if _callback_active.get():
+        raise NestedTransactionError("Nested callback transactions and savepoints are unsupported")
+
 
 FlushFn = Callable[["DatabaseConnection", list[Any]], Awaitable[None]]
 
@@ -407,6 +445,68 @@ class DatabaseBackend(ABC):
         """
         ...  # pragma: no cover
         yield  # type: ignore[misc]
+
+    @asynccontextmanager
+    async def _transaction_attempt(self) -> AsyncIterator[DatabaseConnection]:
+        """Open one serializable attempt; providers must implement its lifecycle."""
+        raise NotImplementedError("Provider does not implement replayable transactions")
+        yield  # pragma: no cover
+
+    async def run_transaction(
+        self,
+        work: Callable[[DatabaseConnection], Awaitable[_T]],
+        *,
+        operation_id: str,
+    ) -> _T:
+        """Return the committed callback value, replaying only definite aborts.
+
+        Args:
+            work: Sequential database work without external effects or nested transactions.
+            operation_id: Nonempty correlation identifier allocated before replay.
+
+        Returns:
+            The fully materialized result of the committed attempt.
+
+        Raises:
+            TransactionRetryExhaustedError: The five-attempt or thirty-second budget expires.
+            NestedTransactionError: A callback is already active in this logical context.
+            TransactionOutcomeUnknownError: A provider cannot establish commit outcome.
+        """
+        _refuse_nested_transaction()
+        if not isinstance(operation_id, str) or not operation_id:
+            raise ValueError("operation_id must be a nonempty string")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 30.0
+        attempt_count = 0
+        last_abort: TransactionAbortedError | None = None
+        token = _callback_active.set(True)
+        try:
+            while True:
+                if loop.time() >= deadline:
+                    raise TransactionRetryExhaustedError(operation_id, attempt_count, "deadline") from last_abort
+                if attempt_count >= 5:
+                    raise TransactionRetryExhaustedError(operation_id, attempt_count, "attempt_limit") from last_abort
+                timeout = asyncio.timeout_at(deadline)
+                try:
+                    async with timeout:
+                        async with self._transaction_attempt() as conn:
+                            attempt_count += 1
+                            result = await work(conn)
+                        return result
+                except TimeoutError:
+                    if not timeout.expired():
+                        raise
+                    raise TransactionRetryExhaustedError(operation_id, attempt_count, "deadline") from last_abort
+                except TransactionAbortedError as error:
+                    last_abort = error
+                if attempt_count >= 5:
+                    raise TransactionRetryExhaustedError(operation_id, attempt_count, "attempt_limit") from last_abort
+                delay = max(last_abort.retry_delay, random.uniform(0.0, min(2.0, 0.1 * 2 ** (attempt_count - 1))))
+                if loop.time() + delay >= deadline:
+                    raise TransactionRetryExhaustedError(operation_id, attempt_count, "deadline") from last_abort
+                await asyncio.sleep(delay)
+        finally:
+            _callback_active.reset(token)
 
     @abstractmethod
     def get_pool(self) -> Any:

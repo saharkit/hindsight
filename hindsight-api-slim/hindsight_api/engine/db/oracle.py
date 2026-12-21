@@ -13,6 +13,7 @@ Requires: python-oracledb (thin mode — pure Python, no Oracle client needed).
 Supports multi-tenant schema isolation via ALTER SESSION SET CURRENT_SCHEMA.
 """
 
+import asyncio
 import datetime
 import inspect
 import json
@@ -38,7 +39,13 @@ class _OracleJSONEncoder(json.JSONEncoder):
         return super().default(o)
 
 
-from .base import DatabaseBackend, DatabaseConnection
+from .base import (
+    DatabaseBackend,
+    DatabaseConnection,
+    TransactionAbortedError,
+    TransactionOutcomeUnknownError,
+    _refuse_nested_transaction,
+)
 from .result import DictResultRow as ResultRow
 
 logger = logging.getLogger(__name__)
@@ -1136,6 +1143,7 @@ class OracleConnection(DatabaseConnection):
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator["OracleConnection"]:
+        _refuse_nested_transaction()
         sp_name = f"sp_{_uuid_mod.uuid4().hex[:12]}"
         cursor = self._conn.cursor()
         await cursor.execute(f"SAVEPOINT {sp_name}")
@@ -1555,6 +1563,7 @@ class OracleBackend(DatabaseBackend):
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[OracleConnection]:
+        _refuse_nested_transaction()
         pool = self._ensure_pool()
         conn = await acquire_conn(
             pool.acquire(), pool_stats=self._pool_stats, warn_threshold_s=self._acquire_warn_threshold_s
@@ -1570,6 +1579,43 @@ class OracleBackend(DatabaseBackend):
             raise
         finally:
             await pool.release(conn)
+
+    @asynccontextmanager
+    async def _transaction_attempt(self) -> AsyncIterator[OracleConnection]:
+        """Run one serializable attempt with provider-typed abort classification."""
+        driver = _import_oracledb()
+        pool = self._ensure_pool()
+        conn = await acquire_conn(
+            pool.acquire(), pool_stats=self._pool_stats, warn_threshold_s=self._acquire_warn_threshold_s
+        )
+        wrapper = OracleConnection(conn)
+        committing = False
+        try:
+            await self._set_session_schema(conn)
+            cursor = conn.cursor()
+            try:
+                await cursor.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+            finally:
+                cursor.close()
+            yield wrapper
+            await wrapper._run_before_commit()
+            committing = True
+            await conn.commit()
+        except BaseException as error:
+            try:
+                await conn.rollback()
+            except BaseException:
+                await pool.drop(conn)
+                conn = None
+            if isinstance(error, driver.DatabaseError) and error.args and error.args[0].code in {8177, 60}:
+                raise TransactionAbortedError() from error
+            if committing and isinstance(error, (ConnectionError, asyncio.CancelledError, TimeoutError)):
+                raise TransactionOutcomeUnknownError("Transaction commit outcome is unknown") from error
+            raise
+        finally:
+            wrapper._before_commit.clear()
+            if conn is not None:
+                await pool.release(conn)
 
     def get_pool(self) -> Any:
         return self._ensure_pool()
